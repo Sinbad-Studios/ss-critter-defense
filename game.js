@@ -50966,6 +50966,7 @@ function updateDiscoveries(profile, run) {
 
 // projects/critter-defense/src/game/model/Types.ts
 var DEFAULT_SETTINGS = {
+  master: 1,
   music: 0.45,
   sound: 0.65,
   reducedEffects: false,
@@ -51464,6 +51465,7 @@ function selectNormalStage(existing, selection) {
     run.relics = structuredClone(existing.relics);
     run.coins = existing.coins;
     run.essence = existing.essence;
+    run.rewardedLifeStages = [...existing.rewardedLifeStages ?? []];
     run.maxHealth = existing.maxHealth;
     run.health = existing.health > 0 ? existing.health : existing.maxHealth;
     run.completedRooms = [...existing.completedRooms];
@@ -51601,6 +51603,22 @@ function localSaveDriver() {
   return Capacitor.isNativePlatform() ? new NativeSaveDriver() : new BrowserSaveDriver();
 }
 
+// projects/critter-defense/src/game/model/RewardedLives.ts
+var AD_LIVES = 25;
+var lifeStageKey = (run) => [run.region, run.node, run.encounterLeg ?? 0, run.endlessWave].join(":");
+function lifeAdOffer(run) {
+  const claimed = (run.rewardedLifeStages ?? []).includes(lifeStageKey(run));
+  const active = !["victory", "defeat"].includes(run.phase) && run.health > 0;
+  return { amount: active && !claimed ? Math.max(0, Math.min(AD_LIVES, run.maxHealth - run.health)) : 0, claimed };
+}
+function grantAdLives(run) {
+  const offer = lifeAdOffer(run);
+  if (!offer.amount) return 0;
+  run.health += offer.amount;
+  (run.rewardedLifeStages ??= []).push(lifeStageKey(run));
+  return offer.amount;
+}
+
 // projects/critter-defense/src/game/services/Simulators.ts
 function rebuildEntitlements(d2) {
   const active = d2.store.purchases.filter(
@@ -51711,6 +51729,19 @@ var LocalAds = class {
     this.repository = repository;
   }
   repository;
+  /** Revalidate the actual saved run/profile/stage, not a stale video snapshot.
+   * Health and the claim ledger commit atomically; duplicate callbacks cannot heal twice. */
+  async finishLives(run, outcome, profileId) {
+    return this.repository.transact((d2) => {
+      const current = d2.runs[profileId];
+      if (d2.activeProfileId !== profileId || !current || current.id !== run.id || current.roomId !== run.roomId || lifeStageKey(current) !== lifeStageKey(run)) return { reward: 0, duplicate: false };
+      const offer = lifeAdOffer(current);
+      if (offer.claimed) return { reward: 0, duplicate: true };
+      const reward = outcome === "completed" ? grantAdLives(current) : 0;
+      d2.ads.records.push({ id: "sim-ad-" + ++d2.store.serial, kind: "rewarded", purpose: "lives", runId: run.id, outcome, at: Date.now(), reward });
+      return { reward, duplicate: false };
+    });
+  }
   eligibleAutomatic(run) {
     return this.eligibleData(this.repository.snapshot(), run);
   }
@@ -52485,12 +52516,13 @@ async function mediaBytes(id, signal) {
 }
 
 // projects/critter-defense/src/game/ui/VideoAd.ts
-function videoAd(content, kind, outcome) {
+function videoAd(content, kind, outcome, volume2 = 1) {
   const video = el("video", "ad-video"), status = el("p", "ad-countdown", "Loading video\u2026");
   video.playsInline = true;
   video.muted = true;
   video.preload = "auto";
   video.poster = assetUrl("lantern-garden.png");
+  video.volume = Number.isFinite(volume2) ? Math.min(1, Math.max(0, volume2)) : 1;
   video.setAttribute("controlsList", "nodownload");
   const controller = new AbortController();
   let objectUrl = null;
@@ -52502,6 +52534,10 @@ function videoAd(content, kind, outcome) {
     video.muted = !video.muted;
     sound.querySelector("span").textContent = video.muted ? "Sound on" : "Sound off";
   }, { id: "ad-sound" });
+  if (video.volume === 0) {
+    sound.disabled = true;
+    sound.querySelector("span").textContent = "Muted in settings";
+  }
   const play = button("Play video", () => void video.play().catch(() => {
     status.textContent = "Tap Play video to continue.";
     play.hidden = false;
@@ -52564,6 +52600,11 @@ function videoAd(content, kind, outcome) {
     });
   });
   return { done, interrupt: () => finish("interrupted") };
+}
+
+// projects/critter-defense/src/game/services/Volume.ts
+function volume(value, fallback = 1) {
+  return value !== void 0 && Number.isFinite(value) ? Math.min(1, Math.max(0, value)) : fallback;
 }
 
 // projects/critter-defense/node_modules/pixi.js/lib/environment-browser/browserExt.mjs
@@ -57704,13 +57745,14 @@ var GameAudio = class {
   apply(settings) {
     this.settings = settings;
     const at = this.context?.currentTime ?? 0;
+    const master = volume(settings.master);
     if (this.musicGain) {
       this.musicGain.gain.cancelScheduledValues(at);
-      this.musicGain.gain.setValueAtTime(settings.music * 0.4 * (at < this.duckUntil ? 0.5 : 1), at);
+      this.musicGain.gain.setValueAtTime(master * volume(settings.music) * 0.4 * (at < this.duckUntil ? 0.5 : 1), at);
     }
     if (this.sfxGain) {
       this.sfxGain.gain.cancelScheduledValues(at);
-      this.sfxGain.gain.setValueAtTime(settings.sound * 0.7, at);
+      this.sfxGain.gain.setValueAtTime(master * volume(settings.sound) * 0.7, at);
     }
   }
   async soundtrack(track) {
@@ -58131,6 +58173,7 @@ var Game = class {
   enemyAlertUntil = 0;
   warningDirector = new WarningDirector();
   adInterrupt = null;
+  pendingLifeReward = false;
   statHealth = el("span");
   statCoins = el("span");
   statWave = el("span");
@@ -58224,6 +58267,7 @@ var Game = class {
       this.previousTime = 0;
     });
     window.addEventListener("pagehide", () => {
+      this.adInterrupt?.();
       void this.checkpoint().catch(
         (error) => this.notify("Could not save: " + String(error))
       );
@@ -58421,7 +58465,7 @@ var Game = class {
     };
   }
   async checkpoint() {
-    if (!this.battle) return;
+    if (!this.battle || this.pendingLifeReward) return;
     const run = structuredClone(this.battle.state), id = this.data.activeProfileId;
     await this.repository.transact((d2) => {
       d2.runs[id] = run;
@@ -59012,9 +59056,20 @@ var Game = class {
       ["coin", this.statCoins],
       ["shield", this.statWave]
     ]) {
-      const stat = el("div", "hud-stat"), text = el("div", "hud-value");
+      const stat = el(icon === "heart" ? "button" : "div", "hud-stat"), text = el("div", "hud-value");
       text.append(image("ui-" + icon + ".png"), value);
       stat.append(image("ui-primary.png", "", "stat-art"), text);
+      if (icon === "heart") {
+        stat.setAttribute("type", "button");
+        stat.dataset.action = "life-ad-shortcut";
+        stat.setAttribute("aria-label", "Gate lives: watch an ad to restore lives");
+        stat.onclick = () => {
+          if (!this.busy) {
+            this.navigate("pause");
+            this.lifeReward();
+          }
+        };
+      }
       this.hud.append(stat);
     }
     const pause = el("button", "icon-button");
@@ -59607,6 +59662,7 @@ var Game = class {
     }
     if (this.clientPreview) content.append(button("Preview controls", () => this.navigate("home"), { id: "preview-controls", kind: "primary" }));
     if (this.clientPreview) content.append(this.environmentSelector());
+    if (this.battle) content.append(button("Watch ad \xB7 +" + AD_LIVES + " lives", () => this.lifeReward(), { id: "life-ad-menu" }));
     content.append(
       button("Resume", () => this.navigate("battle"), {
         id: "resume",
@@ -59769,6 +59825,7 @@ var Game = class {
       this.audio.apply(this.settingsCache);
     };
     for (const [key, label] of [
+      ["master", "Master volume"],
       ["music", "Music volume"],
       ["sound", "Sound volume"]
     ]) {
@@ -59777,13 +59834,22 @@ var Game = class {
       input.min = "0";
       input.max = "1";
       input.step = ".05";
-      input.value = String(settings[key]);
-      input.onchange = () => {
-        void change(key, +input.value).catch(
-          (error) => this.notify("Could not save setting: " + String(error))
-        );
+      input.value = String(volume(settings[key]));
+      input.setAttribute("aria-label", label);
+      input.style.minHeight = "45px";
+      const caption = el("span"), percent = el("output", "", " " + Math.round(Number(input.value) * 100) + "%");
+      caption.append(document.createTextNode(label), percent);
+      input.oninput = () => {
+        const value = volume(+input.value);
+        percent.value = " " + Math.round(value * 100) + "%";
+        input.setAttribute("aria-valuetext", Math.round(value * 100) + " percent");
+        this.settingsCache = { ...this.settingsCache, [key]: value };
+        this.audio.apply(this.settingsCache);
+        void this.repository.transact((d2) => {
+          d2.settings[key] = value;
+        }).catch((error) => this.notify("Could not save volume: " + String(error)));
       };
-      box.append(el("span", "", label), input);
+      box.append(caption, input);
       content.append(box);
     }
     for (const [key, label] of [
@@ -60186,7 +60252,7 @@ var Game = class {
       article(
         "Ad history",
         this.data.ads.records.slice(-8).map(
-          (a2) => a2.kind + ": " + a2.outcome + " (+" + a2.reward + " Essence)"
+          (a2) => a2.kind + ": " + a2.outcome + " (+" + a2.reward + (a2.purpose === "lives" ? " lives)" : " Essence)")
         ).join(" \xB7 ") || "No simulated ads yet."
       ),
       button("Open shop", () => this.navigate("store"))
@@ -60322,6 +60388,45 @@ var Game = class {
         )
       );
   }
+  lifeReward() {
+    if (!this.battle || this.busy) return;
+    const state = this.battle.state, offer = lifeAdOffer(state);
+    const content = this.panel("Restore gate lives", "Optional video reward \xB7 Local ad simulation.");
+    const choice = el("section", "choice");
+    choice.append(image("ui-heart.png", "Gate lives", "portrait"), article(Math.ceil(state.health) + " / " + state.maxHealth + " lives", offer.claimed ? "Claimed for this stage." : offer.amount ? "Watch the full video. Restore up to25 lives, once per stage." : "Your gate is already full or this journey has ended."));
+    choice.append(button(offer.claimed ? "Reward claimed" : offer.amount ? "Watch ad \xB7 +" + offer.amount + " lives" : "No lives needed", () => this.showLifeAd(), { id: "watch-life-ad", disabled: !offer.amount, kind: "primary" }));
+    content.append(choice, button("Back", () => this.navigate("pause"), { id: "life-ad-back" }));
+  }
+  async showLifeAd() {
+    if (!this.battle || this.busy || !lifeAdOffer(this.battle.state).amount) return;
+    this.busy = true;
+    const profileId = this.data.activeProfileId;
+    try {
+      await this.checkpoint();
+      this.pendingLifeReward = true;
+      const run = structuredClone(this.battle.state);
+      const content = this.panel("Watch & restore lives", "Finish the video to restore up to25 gate lives.");
+      this.audio.setAdvertisement(true);
+      const player = videoAd(content, "rewarded", this.data.lab.adOutcome, volume(this.settingsCache.master) * volume(this.settingsCache.sound));
+      this.adInterrupt = player.interrupt;
+      const outcome = await player.done;
+      this.adInterrupt = null;
+      const result = await this.ads.finishLives(run, outcome, profileId);
+      const saved = this.data.runs[profileId];
+      if (result.reward && saved && this.data.activeProfileId === profileId && this.battle.state.id === run.id) {
+        this.battle = this.restoredBattle(saved);
+        this.view.setBattle(this.battle);
+        this.phaseKey = "";
+      }
+      this.notify(result.reward ? "Restored +" + result.reward + " lives." : result.duplicate ? "Lives already claimed for this stage." : outcome === "closed" ? "Video closed. Lives unchanged." : "Video unavailable. Lives unchanged; try again.");
+    } finally {
+      this.pendingLifeReward = false;
+      this.adInterrupt = null;
+      this.audio.setAdvertisement(false, !this.hidden);
+      this.busy = false;
+      this.navigate("pause");
+    }
+  }
   async showAd(kind) {
     if (!this.battle) return;
     this.busy = true;
@@ -60330,7 +60435,7 @@ var Game = class {
       kind === "rewarded" ? "Watch the full video for +50% of your earned Essence." : "Enjoy a short video before your next room. Remove automatic ads in the Shop."
     );
     this.audio.setAdvertisement(true);
-    const player = videoAd(content, kind, lab.adOutcome);
+    const player = videoAd(content, kind, lab.adOutcome, volume(this.settingsCache.master) * volume(this.settingsCache.sound));
     this.adInterrupt = player.interrupt;
     const outcome = await player.done;
     this.adInterrupt = null;

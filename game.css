@@ -1190,3 +1190,4 @@ p {
 .camp-effects { display:flex; flex-wrap:wrap; justify-content:center; gap:12px; }
 .camp-effect { display:flex; align-items:center; justify-content:center; gap:6px; }
 .camp-effect .icon { width:28px; height:28px; object-fit:contain; }
+.hud-stat[type="button"] { appearance:none; background:none; border:0; padding:0; color:inherit; font:inherit; cursor:pointer; }
